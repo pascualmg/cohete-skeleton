@@ -18,6 +18,23 @@ gives you PHP and Composer and `cohete-serve` starts the server.
 `APP_ENV=dev` shows exception details in error responses and dumps requests to the log. Any other value
 is production: unhandled errors answer a generic `500` and nothing internal leaks.
 
+## Requirements and PHP matrix
+
+PHP 8.2 to 8.5 (`"php": "^8.2"`). Every version is tested with `nix flake check`, which runs the
+tests in one check per PHP version: 8.2, 8.3, 8.4 and 8.5. Dependencies are pinned by `composer.lock`
+and fetched once in a fixed-output derivation shared by all the checks.
+
+```bash
+nix develop                 # shell with PHP 8.5 and Composer (nix develop .#php82 for another version)
+composer install
+nix run .#test-php85        # phpunit with one version (test-php82, test-php83, test-php84, test-php85)
+nix flake check             # the whole matrix
+```
+
+> Note: `composer.json` uses `minimum-stability: dev` because `react/mysql` 0.7 (the `MysqlClient` API used here)
+> and `bunny/bunny` 0.6 have no stable release yet. `prefer-stable` is on, so everything else resolves to stable.
+> Move to stable constraints when those two release.
+
 ## Endpoints
 
 | Method | Path | Description |

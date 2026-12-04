@@ -7,28 +7,17 @@ on:
     branches: [ "main" ]
 
 jobs:
-  tests:
-    name: PHP ${{ matrix.php-version }}
+  flake-check:
+    name: nix flake check (PHP 8.2, 8.3, 8.4, 8.5)
     runs-on: ubuntu-latest
-
-    strategy:
-      fail-fast: false
-      matrix:
-        php-version: ['8.2', '8.3']
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
-      - name: Setup PHP
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: ${{ matrix.php-version }}
-          extensions: pcntl, sockets, mbstring
-          coverage: none
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32.1.0
 
-      - name: Install dependencies
-        run: composer install --no-interaction --no-progress
-
-      - name: Run tests
-        run: vendor/bin/phpunit
+      # One check per PHP version (see flake.nix); phpunit and phpstan run in each.
+      - name: Run the PHP matrix
+        run: nix flake check --print-build-logs
