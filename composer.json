@@ -4,7 +4,7 @@
     "type": "project",
     "license": "MIT",
     "require": {
-        "php": ">=8.2",
+        "php": "^8.2",
         "cohete/framework": "^0.2",
         "cohete/ddd": "^0.1",
         "react/mysql": "^0.7@dev",

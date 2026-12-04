@@ -3,84 +3,112 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-darwin" ] (system:
-      let
-        pkgs = import nixpkgs { inherit system; };
+  outputs = { self, nixpkgs }:
+    let
+      systems = [ "x86_64-linux" "aarch64-darwin" ];
+      forAllSystems = nixpkgs.lib.genAttrs systems;
+      pkgsFor = system: import nixpkgs { inherit system; };
 
-        php = pkgs.php82.buildEnv {
-          extensions = { enabled, all }: enabled ++ (with all; [
-            pcntl
-            posix
-            sockets
-            mbstring
-            intl
-          ]);
-          extraConfig = ''
-            memory_limit = 256M
+      # The PHP matrix. The LAST one is the newest: it is what `nix develop` and `nix run .#test` use.
+      phpAttrs = [ "php82" "php83" "php84" "php85" ];
+      newest = "php85";
+
+      phpEnv = pkgs: attr: pkgs.${attr}.buildEnv {
+        extensions = { enabled, all }: enabled ++ (with all; [ pcntl posix sockets mbstring intl ]);
+        extraConfig = ''
+          memory_limit = 512M
+        '';
+      };
+
+      # composer.lock pins the dependencies; they are downloaded once, in a fixed-output derivation
+      # (the only step with network), and every PHP version of the matrix tests against the same vendor/.
+      # After changing composer.lock: set vendorHash to lib.fakeHash, run `nix flake check`, paste the hash it prints.
+      vendorHash = "sha256-l818oG3TiUeEXI0KBBRQkSNEC6H2PjCufCWruZ5CZjE=";
+
+      vendorFor = pkgs:
+        let php = phpEnv pkgs newest;
+        in pkgs.stdenvNoCC.mkDerivation {
+          name = "cohete-skeleton-vendor";
+          src = builtins.path { path = ./.; name = "manifest"; filter = p: _: baseNameOf p == "composer.json" || baseNameOf p == "composer.lock"; };
+          nativeBuildInputs = [ php php.packages.composer pkgs.cacert ];
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+          buildPhase = ''
+            export HOME=$TMPDIR COMPOSER_HOME=$TMPDIR/composer
+            composer install --no-interaction --no-progress --prefer-dist --no-scripts --no-autoloader
           '';
+          installPhase = "cp -r vendor $out";
+          dontFixup = true; # no patchShebangs: a fixed-output derivation cannot reference store paths
+          outputHashMode = "recursive";
+          outputHashAlgo = "sha256";
+          outputHash = vendorHash;
         };
 
-        composer = pkgs.php82Packages.composer;
-
-        # Wrapper script: run the async HTTP server
-        run-server = pkgs.writeShellScriptBin "cohete-serve" ''
-          set -euo pipefail
-          if [ ! -d vendor ]; then
-            echo "vendor/ not found. Run: composer install"
-            exit 1
-          fi
-          exec ${php}/bin/php src/bootstrap.php "$@"
+      # Runs phpunit with the given PHP over the shared vendor/.
+      testsFor = pkgs: attr:
+        let php = phpEnv pkgs attr;
+        in pkgs.runCommand "cohete-skeleton-tests-${attr}" {
+          nativeBuildInputs = [ php php.packages.composer ];
+        } ''
+          cp -r ${self} source && chmod -R u+w source && cd source
+          cp -r ${vendorFor pkgs} vendor && chmod -R u+w vendor
+          export HOME=$TMPDIR COMPOSER_HOME=$TMPDIR/composer
+          composer dump-autoload --no-interaction
+          php -v | head -1
+          php vendor/bin/phpunit --no-coverage
+          touch $out
         '';
 
-        # Wrapper script: run tests
-        run-tests = pkgs.writeShellScriptBin "cohete-test" ''
+      # `nix run .#test[-phpNN] [-- phpunit args]` in the working tree (installs vendor/ if missing).
+      runner = pkgs: attr: name: cmd:
+        let php = phpEnv pkgs attr;
+        in pkgs.writeShellScriptBin name ''
           set -euo pipefail
-          if [ ! -f vendor/bin/phpunit ]; then
-            echo "phpunit not found. Run: composer install"
-            exit 1
+          export PATH=${pkgs.lib.makeBinPath [ php php.packages.composer pkgs.git ]}:$PATH
+          export COMPOSER_HOME="''${COMPOSER_HOME:-$PWD/.composer-home}"
+          if [ ! -f vendor/autoload.php ]; then
+            composer install --no-interaction --no-progress
           fi
-          exec vendor/bin/phpunit "$@"
+          php -v | head -1
+          ${cmd}
         '';
+    in
+    {
+      devShells = forAllSystems (system:
+        let
+          pkgs = pkgsFor system;
+          shell = attr:
+            let php = phpEnv pkgs attr;
+            in pkgs.mkShell {
+              buildInputs = [ php php.packages.composer ];
+              shellHook = ''
+                echo "cohete-skeleton dev environment (PHP $(php -r 'echo PHP_VERSION;'))"
+                echo "  composer install"
+                echo "  nix run .#test        phpunit        (nix run .#test-php83 ... per version)"
+                echo "  nix flake check       the whole matrix: ${builtins.concatStringsSep ", " phpAttrs}"
+              '';
+            };
+        in
+        { default = shell newest; } // nixpkgs.lib.genAttrs phpAttrs shell);
 
-      in {
-        devShells.default = pkgs.mkShell {
-          buildInputs = [
-            php
-            composer
-            run-server
-            run-tests
-          ];
+      apps = forAllSystems (system:
+        let
+          pkgs = pkgsFor system;
+          app = attr: name: cmd: { type = "app"; program = "${runner pkgs attr name cmd}/bin/${name}"; };
+          perVersion = nixpkgs.lib.listToAttrs (map (attr: {
+            name = "test-${attr}";
+            value = app attr "cohete-skeleton-test-${attr}" ''exec vendor/bin/phpunit "$@"'';
+          }) phpAttrs);
+        in
+        {
+          default = app newest "cohete-serve" ''exec php src/bootstrap.php "$@"'';
+          test = app newest "cohete-skeleton-test" ''exec vendor/bin/phpunit "$@"'';
+        } // perVersion);
 
-          shellHook = ''
-            echo "-------------------------------------------"
-            echo " Cohete Skeleton - dev environment"
-            echo "-------------------------------------------"
-            echo "PHP:      $(php -r 'echo PHP_VERSION;')"
-            echo "Composer: $(composer --version 2>/dev/null | head -1)"
-            echo ""
-            echo "Commands:"
-            echo "  composer install    Install dependencies"
-            echo "  cohete-serve        Start HTTP server on :8080"
-            echo "  cohete-test         Run PHPUnit tests"
-            echo "  make run            Start HTTP server (via Makefile)"
-            echo "  make test           Run tests (via Makefile)"
-            echo "-------------------------------------------"
-          '';
-        };
-
-        apps.default = {
-          type = "app";
-          program = "${run-server}/bin/cohete-serve";
-        };
-
-        apps.test = {
-          type = "app";
-          program = "${run-tests}/bin/cohete-test";
-        };
-      }
-    );
+      # `nix flake check`: one check per PHP version.
+      checks = forAllSystems (system:
+        let pkgs = pkgsFor system;
+        in nixpkgs.lib.genAttrs (map (a: "tests-${a}") phpAttrs) (name: testsFor pkgs (nixpkgs.lib.removePrefix "tests-" name)));
+    };
 }
